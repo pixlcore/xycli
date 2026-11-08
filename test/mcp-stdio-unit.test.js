@@ -2,7 +2,26 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('node:http');
 const { spawnSync } = require('node:child_process');
+const { once } = require('node:events');
 const { httpRPC, stdioClient } = require('./helpers/mcp.js');
+
+test('modern STDIO advertises a static catalog and logs useful protocol errors', async t => {
+	const client = stdioClient(t, { XYOPS_BASE_URL: 'http://127.0.0.1:1', XYOPS_API_KEY: 'fixture-key' });
+	const _meta = { 'io.modelcontextprotocol/protocolVersion': '2026-07-28', 'io.modelcontextprotocol/clientCapabilities': {} };
+	assert.deepEqual((await client.request('server/discover', { _meta })).result.capabilities.tools, { listChanged: false });
+	assert.ok((await client.request('tools/list', { _meta })).result.tools.length);
+	
+	// Once modern traffic pins the connection, legacy requests are rejected.
+	// Observe stderr before sending to avoid missing a fast child's diagnostic.
+	const diagnostic = once(client.child.stderr, 'data', { signal: AbortSignal.timeout(5000) });
+	assert.ok((await client.initialize()).error);
+	await diagnostic;
+	assert.match(client.stderr(), /MCP protocol error on stdin: Rejected 2025-era request/);
+	assert.doesNotMatch(client.stderr(), /fixture-key/);
+	assert.ok((await client.request('tools/list', { _meta })).result.tools.length);
+	client.child.stdin.end();
+	assert.equal((await client.exit)[0], 0);
+});
 
 test('STDIO uses the real CLI and SDK with protocol-only stdout and clean EOF', async t => {
 	let calls = 0;
@@ -16,7 +35,7 @@ test('STDIO uses the real CLI and SDK with protocol-only stdout and clean EOF', 
 	await new Promise(resolve => backend.listen(0, '127.0.0.1', resolve));
 	t.after(() => new Promise(resolve => { backend.close(resolve); backend.closeAllConnections(); }));
 	const client = stdioClient(t, { XYOPS_BASE_URL: 'http://127.0.0.1:' + backend.address().port, XYOPS_API_KEY: 'fixture-key', XYOPS_RETRIES: '4' }, ['mcp', 'stdio', '--verbose', '--debug', '--read-only']);
-	assert.ok((await client.initialize()).result);
+	assert.deepEqual((await client.initialize()).result.capabilities.tools, { listChanged: false });
 	const listing = await client.request('tools/list');
 	assert.equal(listing.result.tools.length, 8);
 	assert.equal((await client.call('get_event', { id: 'fixture' })).result.structuredContent.event.revision, 2);

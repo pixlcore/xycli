@@ -9,7 +9,120 @@ const { createContext } = require('../lib/mcp/context.js');
 const factory = require('../lib/mcp/server.js');
 const start = require('../lib/mcp/transports/http.js');
 const tools = require('../lib/mcp/registry.js')();
-const { httpRPC } = require('./helpers/mcp.js');
+const { decode, httpRPC } = require('./helpers/mcp.js');
+
+test('HTTP advertises a static tool catalog for modern and legacy clients', async t => {
+	// Both permission modes use the same static catalog capabilities. Check the
+	// wire responses so an SDK default cannot silently re-enable notifications.
+	for (const read_only of [false, true]) {
+		const service = await start(factory(tools, createContext({}, { read_only })), { ...configuration({}, {}), port: 0, log() {} });
+		t.after(() => service.close());
+		const url = 'http://127.0.0.1:' + service.address.port + '/mcp';
+		const headers = { Authorization: 'Bearer fixture-key' };
+		const modern = await httpRPC(url, 'server/discover', {}, { headers, modern: true });
+		const legacy = await httpRPC(url, 'initialize', {
+			protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'xycli-test', version: '1' }
+		}, { headers });
+		for (const reply of [modern, legacy]) assert.deepEqual(reply.result.capabilities.tools, { listChanged: false });
+		const listing = await httpRPC(url, 'tools/list', {}, { headers, modern: true });
+		assert.equal(listing.result.tools.length, read_only ? 8 : tools.size);
+	}
+});
+
+test('HTTP keeps intentional subscription refusals quiet and reports other protocol errors', async t => {
+	const logs = [];
+	const service = await start(factory(tools, createContext({})), { ...configuration({}, {}), port: 0, log: line => logs.push(line) });
+	t.after(() => service.close());
+	const url = 'http://127.0.0.1:' + service.address.port + '/mcp';
+	const headers = { Authorization: 'Bearer fixture-key' };
+	
+	// Clients may subscribe despite listChanged:false. Keep the SDK's refusal
+	// on the wire, without treating our deliberate zero limit as a server fault.
+	for (let attempt = 0; attempt < 2; attempt++) {
+		const response = await fetch(url, {
+			method: 'POST', headers: {
+				...headers, 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream',
+				'MCP-Protocol-Version': '2026-07-28', 'Mcp-Method': 'subscriptions/listen'
+			},
+			body: JSON.stringify({ jsonrpc: '2.0', id: attempt + 1, method: 'subscriptions/listen', params: {
+				notifications: { toolsListChanged: true },
+				_meta: { 'io.modelcontextprotocol/protocolVersion': '2026-07-28', 'io.modelcontextprotocol/clientCapabilities': {} }
+			} })
+		});
+		assert.equal(response.status, 200);
+		assert.deepEqual((await decode(response)).error, { code: -32603, message: 'Subscription limit reached' });
+	}
+	assert.deepEqual(logs, []);
+	
+	// A mismatched routing header must still produce a useful diagnostic.
+	// Include the caller's key in that header to exercise diagnostic redaction.
+	const rejected = await httpRPC(url, 'tools/list', {}, {
+		modern: true, headers: { ...headers, 'Mcp-Method': 'fixture-key' }
+	});
+	assert.ok(rejected.error);
+	assert.equal(logs.length, 1);
+	assert.match(logs[0], /^MCP protocol error on HTTP request: .*Mcp-Method/i);
+	assert.doesNotMatch(logs[0], /fixture-key/);
+	assert.ok((await httpRPC(url, 'tools/list', {}, { headers, modern: true })).result.tools.length);
+});
+
+test('HTTP protocol errors include the cause and redact each concurrent caller key', async t => {
+	const logs = [];
+	const service = await start(async ({ apiKey }) => {
+		// A failed factory reaches the SDK's protocol error callback. Vary the
+		// timing to verify request-scoped diagnostics across concurrent callers.
+		await new Promise(resolve => setTimeout(resolve, apiKey === 'slow-secret' ? 20 : 1));
+		throw new Error('Fixture setup failed for ' + apiKey);
+	}, { ...configuration({}, {}), port: 0, log: line => logs.push(line) });
+	t.after(() => service.close());
+	const url = 'http://127.0.0.1:' + service.address.port + '/mcp';
+	const replies = await Promise.all(['slow-secret', 'fast-secret'].map(key => httpRPC(url, 'server/discover', {}, {
+		modern: true, headers: { Authorization: 'Bearer ' + key }
+	})));
+	assert.ok(replies.every(reply => reply.error));
+	assert.deepEqual(logs, [
+		'MCP protocol error on HTTP request: Fixture setup failed for [redacted]',
+		'MCP protocol error on HTTP request: Fixture setup failed for [redacted]'
+	]);
+});
+
+test('HTTP logs subscription faults other than the intentional zero limit', async t => {
+	const logs = [];
+	// Inject a nearby SDK diagnostic through its real error callback. A broad
+	// match for subscription errors would hide a future nonzero capacity fault.
+	const message = 'subscriptions/listen refused: subscription limit reached (1)';
+	const service = await start(() => { throw new Error(message); }, {
+		...configuration({}, {}), port: 0, log: line => logs.push(line)
+	});
+	t.after(() => service.close());
+	const reply = await httpRPC('http://127.0.0.1:' + service.address.port + '/mcp', 'server/discover', {}, {
+		modern: true, headers: { Authorization: 'Bearer fixture-key' }
+	});
+	assert.ok(reply.error);
+	assert.deepEqual(logs, ['MCP protocol error on HTTP request: ' + message]);
+});
+
+test('HTTP adapter errors include their underlying cause', async t => {
+	const logs = [];
+	const service = await start(factory(tools, createContext({})), { ...configuration({}, {}), port: 0, log: line => logs.push(line) });
+	t.after(() => service.close());
+	// Node's web Request conversion rejects TRACE before MCP dispatch. Use a
+	// native request because fetch itself refuses to send this HTTP method.
+	const status = await new Promise((resolve, reject) => {
+		const request = http.request({
+			hostname: '127.0.0.1', port: service.address.port, path: '/mcp', method: 'TRACE',
+			headers: { Authorization: 'Bearer fixture-key' }
+		}, response => {
+			response.resume();
+			response.on('end', () => resolve(response.statusCode));
+		});
+		request.on('error', reject);
+		request.end();
+	});
+	assert.equal(status, 500);
+	assert.equal(logs.length, 1);
+	assert.match(logs[0], /^MCP HTTP adapter error: .*TRACE.*unsupported/i);
+});
 
 test('HTTP serves both protocol generations, validates calls and rejects unauthorized access', async t => {
 	let calls = 0;
