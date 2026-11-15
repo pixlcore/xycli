@@ -166,6 +166,9 @@ This opens only the HTTPS listener. Restart after replacing certificate files. U
 | `delete_event` | Delete an event while retaining historical jobs. Active jobs prevent deletion. |
 | `run_event` | Launch an enabled event with a manual trigger, optionally supplying parameters and input data. |
 | `get_job` | Inspect job state, completion and output. Optional `fields` selects other job properties. |
+| `get_job_log` | Read a completed job's console log, including archived logs, in bounded byte ranges. |
+| `tail_job_log` | Read recent console output from a running job, along with its current state. |
+| `get_workflow_job_outputs` | Inspect paginated direct child results, console output and output data from a completed workflow. |
 | `search_jobs` | Search completed jobs with query, pagination and sorting. |
 | `create_ticket` | Create a ticket with a subject, Markdown body and optional classification/assignment. |
 | `update_ticket` | Apply only supplied fields to a ticket by exact ID. |
@@ -183,6 +186,30 @@ Updates, deletions and executions require exact IDs. Event creation requires an 
 Event updates preserve omitted top-level fields. Supplied objects and arrays replace their saved values, including `params`, `triggers` and `workflow`. Read the definition first and include the values you want to retain. Stale revisions are rejected instead of silently overwriting newer changes.
 
 `run_event` returns immediately with a job ID. Use `get_job` until `final` is true, or search with `event:EVENT_ID` or `tags:_error`. Launches accept parameter overrides and `input.data`, but not arbitrary event overrides, test-mode bypasses or local-file uploads.
+
+### Job output
+
+`get_job` includes structured output `data` and any console `output` stored inline with the job. Use the log tools when you need live console text or a completed log that was archived separately. All three tools are available in read-only mode and use the caller's API-key permissions. Download tokens and generated download URLs are not returned.
+
+For a completed job, call `get_job_log` with `{"id":"JOB_ID"}`. The result includes `text`, the requested byte `offset`, a byte `next_offset`, and `truncated`. The default `max_bytes` is 32768 (32 KiB). If `truncated` is `true`, call again using the returned `next_offset`:
+
+```json
+{ "id": "JOB_ID", "offset": 32768, "max_bytes": 32768 }
+```
+
+Offsets count bytes in the uncompressed log. Pages preserve UTF-8 character boundaries, so please use the actual `next_offset` from each response. Archived gzip logs are decompressed automatically. The tool retains only the requested range and stops downloading when it detects more text; later pages reread the log from the beginning to reach their offset. A job with no available log returns empty text. Running jobs should use `tail_job_log` instead.
+
+For live output, call `tail_job_log` with `{"id":"JOB_ID","max_bytes":32768}`. This returns immediately with recent `text`, `state`, `final`, `requested_bytes`, and `tail_only: true`. xyOps aligns the tail to log lines, so it can return less text than requested. The `truncated` flag describes additional clipping of this returned tail; a `false` value does not mean the text contains the entire log. An empty tail can mean the job is queued or has not produced output yet. When `final` is `true`, switch to `get_job_log` for the completed log.
+
+You can repeat live-tail calls to inspect progress. Successive tails may overlap or miss intervening output from a busy job. They do not provide a lossless stream or hold the tool call open until completion. For continuous following, use `xy job stream JOB_ID` or the xyOps `stream_job` API.
+
+For a completed workflow, call `get_workflow_job_outputs` with `{"id":"WORKFLOW_JOB_ID","limit":10}`. The result contains `rows`, `total`, `offset`, `limit`, and `next_offset`. Each row includes the child job ID, workflow `node` ID, result details, available inline `output`, and output `data`. Children are ordered by node ID, then execution order within the node, including repeated executions and retries. Use `next_offset` to request the next page while it is less than `total`.
+
+Workflow `max_bytes` defaults to 8192 (8 KiB) per child's console output and per child's serialized output data. `output_truncated` identifies clipped inline text. Oversized data is returned as a text `data_preview` with `data_truncated: true`; otherwise `data` retains its original JSON value. `log_available` identifies a captured console log, while `log_inline` identifies output stored in the job record. Use `get_job_log` with the child's ID for an archived or truncated log, and `get_job` with `fields: ["data"]` for larger structured data, subject to the overall result limit.
+
+Only direct children are returned. A nested workflow appears as a child with `type: "workflow"`; call `get_workflow_job_outputs` with that child's ID to inspect its children. Missing, expired or inaccessible children return an `error` in their row, while the remaining page is still returned. Every child lookup independently checks the caller's permissions.
+
+All three tools accept `max_bytes` from 4 through 262144 (256 KiB). The overall `max_result_bytes` limit still applies, including JSON escaping and metadata. If a response exceeds it, reduce `max_bytes` or the workflow page `limit`.
 
 ### Tickets
 
@@ -213,12 +240,12 @@ Every bundled `.js` file in `lib/mcp/tools/` exports:
 
 The registry sorts and loads files once, checks exports/names, and compiles schemas. Helpers belong outside the tools directory. Duplicate names or malformed definitions stop startup.
 
-The context supplies `callAPI(name, params)`, `signal`, `log`, and `limits`. HTTP scopes this context to the incoming key. Tool modules must use `context.callAPI()` so every upstream call uses the correct credentials. Add newly required methods to the shared boundary's read/write API allowlists. Calls use the existing SDK. Cancellation prevents subsequent API calls but cannot undo requests already sent.
+The context supplies `callAPI(name, params)`, `readJobLog(id, offset, max_bytes)`, `signal`, `log`, and `limits`. HTTP scopes this context to the incoming key. Tool modules must use these context methods so every upstream call uses the correct credentials. `readJobLog` handles bounded raw-text downloads; JSON APIs use `callAPI`. Add newly required JSON methods to the shared boundary's read/write API allowlists. Calls use the existing SDK. Cancellation prevents subsequent API calls but cannot undo requests already sent.
 
 Both transports invoke the same modules. A tool can combine API calls, simplify inputs and select useful outputs. The runtime validates arguments and returns structured data plus JSON text. Provide pagination or field selection for large results. Keep credentials and raw transport envelopes out of outputs and diagnostics.
 
 ## Tests
 
-`npm run test:offline` includes schema, permission-boundary and wire-level STDIO/HTTP/HTTPS checks using fixtures. The TLS key in `test/fixtures/mcp/` is a public test fixture, never a deployment credential.
+`npm run test:offline` includes schema, permission-boundary and wire-level STDIO/HTTP/HTTPS checks using fixtures, including compressed logs, byte pagination, live tails and workflow child output. The TLS key in `test/fixtures/mcp/` is a public test fixture, never a deployment credential.
 
-`node test.js mcp` runs the live suite against `http://localhost:5522`. It requires administrator test credentials, an enabled category, the stock Shell Plugin and a connected worker. It creates disposable events/API keys and a draft ticket, runs a harmless echo job, takes server/group snapshots, verifies restricted-key behavior over STDIO and concurrent HTTP requests, and cleans up its records. Monitoring tests require a worker in a group with a saved monitoring sample. The ticket remains a draft to suppress notifications; the suite deletes only snapshots it created and verifies their removal.
+`node test.js mcp` runs the live suite against `http://localhost:5522`. It requires administrator test credentials, an enabled category, the stock Shell Plugin and a connected worker. It creates disposable events/API keys and a draft ticket, runs harmless echo jobs including a workflow child, checks live tails and completed output, takes server/group snapshots, verifies restricted-key behavior over STDIO and concurrent HTTP requests, and cleans up its records. Monitoring tests require a worker in a group with a saved monitoring sample. The ticket remains a draft to suppress notifications; the suite deletes only snapshots it created and verifies their removal.

@@ -37,7 +37,7 @@ test('STDIO uses the real CLI and SDK with protocol-only stdout and clean EOF', 
 	const client = stdioClient(t, { XYOPS_BASE_URL: 'http://127.0.0.1:' + backend.address().port, XYOPS_API_KEY: 'fixture-key', XYOPS_RETRIES: '4' }, ['mcp', 'stdio', '--verbose', '--debug', '--read-only']);
 	assert.deepEqual((await client.initialize()).result.capabilities.tools, { listChanged: false });
 	const listing = await client.request('tools/list');
-	assert.equal(listing.result.tools.length, 8);
+	assert.equal(listing.result.tools.length, 11);
 	assert.equal((await client.call('get_event', { id: 'fixture' })).result.structuredContent.event.revision, 2);
 	assert.equal(calls, 1);
 	const rejected = await client.call('run_event', { id: 'fixture' });
@@ -104,7 +104,7 @@ for (const { host, urlHost } of [{ host: '127.0.0.1', urlHost: '127.0.0.1' }, { 
 		const listing = await httpRPC(url, 'tools/list', {}, {
 			modern: true, headers: { Authorization: 'Bearer fixture-token' }
 		});
-		assert.equal(listing.result.tools.length, 8);
+		assert.equal(listing.result.tools.length, 11);
 		assert.equal((await fetch(url)).status, 401);
 		// Binding IPv6 must not weaken the Host allowlist.
 		const rejectedHost = await new Promise((resolve, reject) => {
@@ -172,7 +172,7 @@ test('ticket and monitoring tools use real SDK routes and validated STDIO inputs
 	const client = stdioClient(t, { XYOPS_BASE_URL: 'http://127.0.0.1:' + backend.address().port, XYOPS_API_KEY: 'fixture-key', XYOPS_MCP: '{}' });
 	await client.initialize();
 	const listing = await client.request('tools/list');
-	assert.equal(listing.result.tools.length, 17);
+	assert.equal(listing.result.tools.length, 20);
 	const invoke = async (name, args) => {
 		const reply = await client.call(name, args);
 		assert.ok(reply.result && !reply.result.isError, JSON.stringify(reply));
@@ -208,6 +208,107 @@ test('ticket and monitoring tools use real SDK routes and validated STDIO inputs
 		assert.ok(reply.error || reply.result.isError, name);
 	}
 	assert.equal(requests.length, count);
+	client.child.stdin.end();
+	assert.equal((await client.exit)[0], 0);
+});
+
+test('job output tools use real SDK downloads, gzip, byte pages and read-only STDIO', async t => {
+	const { gzipSync } = require('node:zlib');
+	const text = 'abc😀é\n' + 'Archived output\n'.repeat(10000);
+	const requests = [];
+	const backend = http.createServer((request, response) => {
+		const url = new URL(request.url, 'http://fixture');
+		const name = url.pathname.split('/')[3];
+		const id = url.searchParams.get('id');
+		requests.push({ name, id });
+		assert.equal(request.headers['x-api-key'], 'fixture-key');
+		if (name === 'get_job_log') {
+			if (id === 'empty') { response.writeHead(204); response.end(); return; }
+			if (id === 'denied') { response.writeHead(403); response.end('Permission denied '.repeat(100)); return; }
+			response.setHeader('Content-Type', 'text/plain');
+			if (id === 'plain') { response.end('plain output'); return; }
+			response.setHeader('Content-Encoding', 'gzip');
+			response.end(id === 'broken' ? 'not gzip' : gzipSync(text));
+			return;
+		}
+		response.setHeader('Content-Type', 'application/json');
+		if (name === 'tail_live_job_log') {
+			// This API accepts POST JSON. Collect the body to check the SDK route.
+			let body = '';
+			request.on('data', chunk => { body += chunk; });
+			request.on('end', () => {
+				assert.deepEqual(JSON.parse(body), { id: 'running', bytes: 32768 });
+				response.end(JSON.stringify({ code: 0, text: 'live output' }));
+			});
+			return;
+		}
+		const job = id === 'parent' ? { id, type: 'workflow', final: true, workflow: { jobs: { node: [{ id: 'child' }] } } } : { id, final: id !== 'running', output: 'child output', data: { answer: 42 } };
+		response.end(JSON.stringify({ code: 0, token: 'private-token', job }));
+	});
+	await new Promise(resolve => backend.listen(0, '127.0.0.1', resolve));
+	t.after(() => new Promise(resolve => { backend.close(resolve); backend.closeAllConnections(); }));
+	const client = stdioClient(t, {
+		XYOPS_BASE_URL: 'http://127.0.0.1:' + backend.address().port, XYOPS_API_KEY: 'fixture-key', XYOPS_MCP: '{}'
+	}, ['mcp', 'stdio', '--read-only']);
+	await client.initialize();
+	async function invoke(name, args) {
+		const reply = await client.call(name, args);
+		assert.ok(reply.result && !reply.result.isError, JSON.stringify(reply));
+		return reply.result.structuredContent;
+	}
+	const first = await invoke('get_job_log', { id: 'archive', max_bytes: 4 });
+	assert.deepEqual(first, { id: 'archive', text: 'abc', offset: 0, next_offset: 3, truncated: true });
+	const second = await invoke('get_job_log', { id: 'archive', offset: first.next_offset, max_bytes: 4 });
+	assert.equal(second.text, '😀');
+	assert.equal(second.next_offset, 7);
+	const complete = await invoke('get_job_log', { id: 'archive', max_bytes: 262144 });
+	assert.equal(complete.text, text);
+	assert.equal(complete.truncated, false);
+	assert.equal(complete.next_offset, Buffer.byteLength(text));
+	assert.equal((await invoke('get_job_log', { id: 'archive', offset: complete.next_offset })).text, '');
+	assert.equal((await invoke('get_job_log', { id: 'plain' })).text, 'plain output');
+	assert.equal((await invoke('get_job_log', { id: 'empty' })).text, '');
+	for (const id of ['denied', 'broken']) {
+		const reply = await client.call('get_job_log', { id, max_bytes: 4 });
+		assert.equal(reply.result.isError, true, id);
+	}
+	const tail = await invoke('tail_job_log', { id: 'running' });
+	assert.equal(tail.text, 'live output');
+	assert.equal(tail.final, false);
+	const workflow = await invoke('get_workflow_job_outputs', { id: 'parent' });
+	assert.equal(workflow.rows[0].output, 'child output');
+	assert.deepEqual(workflow.rows[0].data, { answer: 42 });
+	assert.ok(!JSON.stringify(workflow).includes('private-token'));
+	assert.deepEqual(requests.slice(-2), [{ name: 'get_job', id: 'parent' }, { name: 'get_job', id: 'child' }]);
+	client.child.stdin.end();
+	assert.equal((await client.exit)[0], 0);
+});
+
+test('cancelling a log download closes its upstream socket and permits clean shutdown', { timeout: 10000 }, async t => {
+	let started;
+	const starting = new Promise(resolve => { started = resolve; });
+	let closed;
+	const closing = new Promise(resolve => { closed = resolve; });
+	const backend = http.createServer((request, response) => {
+		response.on('close', closed);
+		response.writeHead(200, { 'Content-Type': 'text/plain' });
+		response.write('Still downloading\n');
+		started();
+	});
+	await new Promise(resolve => backend.listen(0, '127.0.0.1', resolve));
+	t.after(() => new Promise(resolve => { backend.close(resolve); backend.closeAllConnections(); }));
+	const client = stdioClient(t, {
+		XYOPS_BASE_URL: 'http://127.0.0.1:' + backend.address().port, XYOPS_API_KEY: 'fixture-key', XYOPS_MCP: '{}'
+	});
+	await client.initialize();
+	// Write a known request ID directly so cancellation targets the exact
+	// invocation without adding a pending call to the small test client.
+	client.child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 999, method: 'tools/call', params: {
+		name: 'get_job_log', arguments: { id: 'large' }
+	} }) + '\n');
+	await starting;
+	client.child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 999 } }) + '\n');
+	await closing;
 	client.child.stdin.end();
 	assert.equal((await client.exit)[0], 0);
 });

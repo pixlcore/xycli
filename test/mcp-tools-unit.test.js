@@ -10,7 +10,7 @@ const tools = require('../lib/mcp/registry.js')();
 
 test('tool schemas reject unsafe or ambiguous mutation inputs', async () => {
 	const validate = (name, args) => tools.get(name).inputSchema['~standard'].validate(args);
-	assert.equal(tools.size, 17);
+	assert.equal(tools.size, 20);
 	assert.ok((await validate('create_event', { event: { title: 'Test', category: 'general', enabled: false } })).issues);
 	assert.ok((await validate('update_event', { id: 'test', changes: { title: 'New' } })).issues);
 	assert.ok((await validate('update_event', { id: 'test', revision: 0, changes: {} })).issues);
@@ -209,4 +209,104 @@ test('take_snapshot dispatches server and group requests without starting watche
 	});
 	assert.deepEqual(await tools.get('take_snapshot').run({ server: 's1' }, context), { id: 'sn1', type: 'server', server: 's1' });
 	assert.deepEqual(await tools.get('take_snapshot').run({ group: 'main' }, context), { id: 'sn2', type: 'group', group: 'main' });
+});
+
+test('job output schemas validate byte bounds, pagination and exact job IDs', async () => {
+	for (const name of ['get_job_log', 'tail_job_log', 'get_workflow_job_outputs']) {
+		assert.equal(tools.get(name).description.annotations.readOnlyHint, true);
+		const validate = args => tools.get(name).inputSchema['~standard'].validate(args);
+		assert.ok(!(await validate({ id: 'j1' })).issues);
+		for (const args of [{}, { id: '../j1' }, { id: 'j1', max_bytes: 0 }, { id: 'j1', max_bytes: 262145 }, { id: 'j1', token: 'private' }]) {
+			assert.ok((await validate(args)).issues, name + ': ' + JSON.stringify(args));
+		}
+	}
+	for (const offset of [-1, 1.5, Number.MAX_SAFE_INTEGER]) {
+		assert.ok((await tools.get('get_job_log').inputSchema['~standard'].validate({ id: 'j1', offset })).issues);
+	}
+});
+
+test('live tails use the caller key and report completion races without claiming a lossless stream', async () => {
+	const requests = [];
+	const api = {
+		tail_live_job_log: async (params, options) => {
+			requests.push(params);
+			assert.equal(options.headers['X-API-Key'], 'reader-key');
+			return { data: { code: 0, text: 'abc😀end' } };
+		},
+		get_job: async (params, options) => {
+			assert.equal(options.headers['X-API-Key'], 'reader-key');
+			return { data: { code: 0, token: 'private-token', job: { id: params.id, state: 'complete', final: true } } };
+		}
+	};
+	const context = createContext(api, { api_key: 'server-key', read_only: true }).withApiKey('reader-key');
+	const tail = await tools.get('tail_job_log').run({ id: 'j1', max_bytes: 4 }, context);
+	assert.deepEqual(requests, [{ id: 'j1', bytes: 4 }]);
+	assert.deepEqual(tail, { id: 'j1', state: 'complete', final: true, text: 'abc', truncated: true, tail_only: true, requested_bytes: 4 });
+	api.tail_live_job_log = async () => ({ data: { code: 0, text: '' } });
+	assert.equal((await tools.get('tail_job_log').run({ id: 'j1' }, context)).final, true);
+	api.get_job = async () => ({ data: { code: 0, job: { id: 'j1', state: 'active' } } });
+	assert.equal((await tools.get('tail_job_log').run({ id: 'j1' }, context)).final, false);
+	api.tail_live_job_log = async () => ({ data: { code: 'access', description: 'Permission denied' } });
+	await assert.rejects(tools.get('tail_job_log').run({ id: 'j1' }, context), /Permission denied/);
+});
+
+test('workflow output pages preserve attempts, bound text/data and isolate inaccessible children', async () => {
+	const requests = [];
+	const parent = { id: 'parent', type: 'workflow', final: true, workflow: { jobs: {
+		z: [{ id: 'nested' }], a: [{ id: 'first' }, { id: 'retry' }, { id: 'denied' }, { id: 'large' }]
+	} } };
+	const context = createContext({ get_job: async (params, options) => {
+		requests.push(params.id);
+		assert.equal(options.headers['X-API-Key'], 'reader-key');
+		if (params.id === 'denied') return { data: { code: 'access', description: 'Permission denied' } };
+		const job = params.id === 'parent' ? parent : (params.id === 'nested' ? { id: 'nested', type: 'workflow', final: true } : {
+			id: params.id, final: true, output: params.id === 'large' ? undefined : 'abc😀end', log_file_size: 100,
+			data: params.id === 'first' ? { ok: 1 } : { big: 'x'.repeat(100) }
+		});
+		return { data: { code: 0, token: 'private-token', job } };
+	} }, { read_only: true, api_key: 'reader-key', max_page_size: 4 });
+	const tool = tools.get('get_workflow_job_outputs');
+	const page = await tool.run({ id: 'parent', max_bytes: 8, limit: 50 }, context);
+	assert.deepEqual(requests, ['parent', 'first', 'retry', 'denied', 'large']);
+	assert.deepEqual(page.rows.map(row => row.node), ['a', 'a', 'a', 'a']);
+	assert.equal(page.total, 5);
+	assert.equal(page.limit, 4);
+	assert.equal(page.next_offset, 4);
+	assert.equal(page.rows[0].output, 'abc😀e');
+	assert.equal(page.rows[0].output_truncated, true);
+	assert.deepEqual(page.rows[0].data, { ok: 1 });
+	assert.equal(page.rows[1].data_truncated, true);
+	assert.ok(Buffer.byteLength(page.rows[1].data_preview) <= 8);
+	assert.deepEqual(page.rows[2], { node: 'a', id: 'denied', error: 'Permission denied' });
+	assert.equal(page.rows[3].log_available, true);
+	assert.equal(page.rows[3].log_inline, false);
+	assert.ok(!JSON.stringify(page).includes('private-token'));
+	const nested = await tool.run({ id: 'parent', offset: page.next_offset }, context);
+	assert.equal(nested.rows[0].id, 'nested');
+	assert.equal(nested.rows[0].type, 'workflow');
+	assert.equal(nested.next_offset, 5);
+	assert.equal((await tool.run({ id: 'parent', offset: 10 }, context)).rows.length, 0);
+	parent.final = false;
+	await assert.rejects(tool.run({ id: 'parent' }, context), /still running/);
+	parent.final = true;
+	parent.workflow.jobs = {};
+	assert.equal((await tool.run({ id: 'parent' }, context)).total, 0);
+	parent.type = 'event';
+	await assert.rejects(tool.run({ id: 'parent' }, context), /not a workflow/);
+});
+
+test('workflow output cancellation stops before reading another child', async () => {
+	const controller = new AbortController();
+	let calls = 0;
+	const context = {
+		limits: { max_page_size: 100 }, signal: controller.signal,
+		async callAPI() {
+			calls++;
+			if (calls === 1) return { job: { type: 'workflow', final: true, workflow: { jobs: { a: [{ id: 'first' }, { id: 'second' }] } } } };
+			controller.abort();
+			throw new Error('Request cancelled');
+		}
+	};
+	await assert.rejects(tools.get('get_workflow_job_outputs').run({ id: 'parent' }, context), /cancelled/);
+	assert.equal(calls, 2);
 });

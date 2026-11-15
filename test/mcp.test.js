@@ -9,6 +9,7 @@ test('MCP live event/job lifecycle and API-key permissions', async t => {
 	const config = loadTestConfig();
 	const stamp = Date.now();
 	const eventID = 'cli_mcp_' + stamp;
+	const workflowID = eventID + '_workflow';
 	const keyID = 'cli_mcp_key_' + stamp;
 	const sdk = require('@pixlcore/xyops-sdk');
 	const jobs = new Set();
@@ -43,7 +44,7 @@ test('MCP live event/job lifecycle and API-key permissions', async t => {
 		const created = await invoke('create_event', { event: {
 			id: eventID, title: 'Disposable MCP Test ' + stamp, enabled: true,
 			category: category.id, plugin: 'shellplug', targets: [target], algo: 'random',
-			params: { script: 'echo XYCLI_MCP_TEST_' + stamp },
+			params: { script: 'echo XYCLI_MCP_TEST_' + stamp + '\nsleep 2\necho Completed' },
 			triggers: [{ type: 'manual', enabled: true }], actions: [], limits: []
 		} });
 		assert.equal(created.event.id, eventID);
@@ -69,10 +70,44 @@ test('MCP live event/job lifecycle and API-key permissions', async t => {
 		assert.ok(!launched.result.isError, 'Restricted key should be able to run the fixture');
 		const jobID = launched.result.structuredContent.id;
 		jobs.add(jobID);
+		// Poll a bounded tail until the worker emits the first marker. This
+		// verifies output while active, without holding an MCP call open.
+		let tail;
+		const tailDeadline = Date.now() + 15000;
+		do {
+			tail = await invoke('tail_job_log', { id: jobID });
+			if (tail.text.includes('XYCLI_MCP_TEST_' + stamp) || tail.final) break;
+			await new Promise(resolve => setTimeout(resolve, 100));
+		} while (Date.now() < tailDeadline);
+		assert.match(tail.text, new RegExp('XYCLI_MCP_TEST_' + stamp));
+		assert.equal(tail.final, false);
 		const job = await finished(jobID);
 		assert.equal(job.code, 0);
+		const log = await invoke('get_job_log', { id: jobID });
+		assert.match(log.text, new RegExp('XYCLI_MCP_TEST_' + stamp));
+		assert.match(log.text, /Completed/);
+		assert.equal(log.truncated, false);
 		const results = await invoke('search_jobs', { query: 'event:' + eventID });
 		assert.ok(results.rows.some(row => row.id === jobID));
+		
+		// Run one direct workflow child and retrieve its output through the
+		// structured MCP tool, without token-authenticated download reports.
+		await invoke('create_event', { event: {
+			id: workflowID, title: 'Disposable MCP Workflow ' + stamp, enabled: true, category: category.id, type: 'workflow',
+			triggers: [{ id: 'manual', type: 'manual', enabled: true }], actions: [], limits: [],
+			workflow: {
+				nodes: [{ id: 'manual', type: 'trigger', x: 100, y: 100 }, { id: 'child', type: 'event', x: 300, y: 100, data: { event: eventID } }],
+				connections: [{ id: 'run_child', source: 'manual', dest: 'child' }]
+			}
+		} });
+		const workflowJob = await invoke('run_event', { id: workflowID });
+		jobs.add(workflowJob.id);
+		assert.equal((await finished(workflowJob.id)).code, 0);
+		const outputs = await invoke('get_workflow_job_outputs', { id: workflowJob.id });
+		assert.equal(outputs.total, 1);
+		assert.equal(outputs.rows[0].node, 'child');
+		assert.equal(outputs.rows[0].code, 0);
+		assert.match(outputs.rows[0].output, new RegExp('XYCLI_MCP_TEST_' + stamp));
 		
 		// Use the HTTP transport against the same live API and compare results.
 		const context = require('../lib/mcp/context.js').createContext(sdk.api, { api_key: config.api_key });
@@ -114,12 +149,13 @@ test('MCP live event/job lifecycle and API-key permissions', async t => {
 			try {
 				const { job } = await call('getJob', { id });
 				if (!job.final) { await call('abortJob', { id }); await finished(id); }
+				// Deleting a workflow also deletes its child records and logs.
 				await call('deleteJob', { id });
 			}
 			catch (err) { errors.push(err); }
 		}
 		try { await cleanupFixtures([
-			{ list: 'events', method: 'deleteEvent', match: item => item.id === eventID },
+			{ list: 'events', method: 'deleteEvent', match: item => item.id === eventID || item.id === workflowID },
 			{ list: 'api_keys', method: 'deleteApiKey', match: item => item.id === keyID }
 		]); }
 		catch (err) { errors.push(err); }

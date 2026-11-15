@@ -25,7 +25,7 @@ test('HTTP advertises a static tool catalog for modern and legacy clients', asyn
 		}, { headers });
 		for (const reply of [modern, legacy]) assert.deepEqual(reply.result.capabilities.tools, { listChanged: false });
 		const listing = await httpRPC(url, 'tools/list', {}, { headers, modern: true });
-		assert.equal(listing.result.tools.length, read_only ? 8 : tools.size);
+		assert.equal(listing.result.tools.length, read_only ? 11 : tools.size);
 	}
 });
 
@@ -141,7 +141,7 @@ test('HTTP serves both protocol generations, validates calls and rejects unautho
 	
 	for (const modern of [false, true]) {
 		const listing = await httpRPC(url, 'tools/list', {}, { headers, modern });
-		assert.equal(listing.result.tools.length, 8);
+		assert.equal(listing.result.tools.length, 11);
 		assert.ok(listing.result.tools.every(tool => tool.annotations.readOnlyHint));
 		const response = await httpRPC(url, 'tools/call', { name: 'get_event', arguments: { id: 'e1' } }, { headers, modern });
 		assert.equal(response.result.structuredContent.event.id, 'e1');
@@ -291,11 +291,51 @@ test('new HTTP mutations use each client key and read-only mode rejects every wr
 	const readonlyURL = 'http://127.0.0.1:' + readonlyService.address.port + '/mcp';
 	const headers = { Authorization: 'Bearer readonly-key' };
 	const listing = await httpRPC(readonlyURL, 'tools/list', {}, { headers });
-	assert.deepEqual(listing.result.tools.map(tool => tool.name).sort(), ['get_event', 'get_event_options', 'get_job', 'list_events', 'list_servers', 'search_alerts', 'search_jobs', 'search_snapshots']);
+	assert.deepEqual(listing.result.tools.map(tool => tool.name).sort(), ['get_event', 'get_event_options', 'get_job', 'get_job_log', 'get_workflow_job_outputs', 'list_events', 'list_servers', 'search_alerts', 'search_jobs', 'search_snapshots', 'tail_job_log']);
 	for (const tool of tools.values()) {
 		if (tool.description.annotations.readOnlyHint) continue;
 		const reply = await httpRPC(readonlyURL, 'tools/call', { name: tool.description.name, arguments: {} }, { headers });
 		assert.ok(reply.error || reply.result.isError, tool.description.name);
 	}
 	assert.equal(forbiddenCalls, 0);
+});
+
+test('HTTP job output tools scope raw downloads and every child lookup to the caller key', async t => {
+	const calls = [];
+	const context = createContext({
+		get_job_log: async (params, options) => {
+			const key = options.headers['X-API-Key'];
+			calls.push({ method: 'log', id: params.id, key });
+			assert.equal(options.retries, 0);
+			if (key === 'denied-key') return { err: 'Permission denied denied-key' };
+			await new Promise(resolve => setTimeout(resolve, key === 'slow-key' ? 20 : 1));
+			options.download.end('Log for ' + key);
+			return { resp: { statusCode: 200 } };
+		},
+		get_job: async (params, options) => {
+			const key = options.headers['X-API-Key'];
+			calls.push({ method: 'job', id: params.id, key });
+			return { data: { code: 0, token: 'private-token', job: params.id === 'parent' ? {
+				id: 'parent', type: 'workflow', final: true, workflow: { jobs: { node: [{ id: 'child' }] } }
+			} : { id: params.id, final: true, output: key } } };
+		}
+	}, { api_key: 'server-key', read_only: true });
+	const service = await start(factory(tools, context), { ...configuration({}, {}), port: 0, log() {} });
+	t.after(() => service.close());
+	const url = 'http://127.0.0.1:' + service.address.port + '/mcp';
+	const replies = await Promise.all(['slow-key', 'fast-key', 'denied-key'].map(key => httpRPC(url, 'tools/call', {
+		name: 'get_job_log', arguments: { id: 'log' }
+	}, { modern: true, headers: { Authorization: 'Bearer ' + key } })));
+	assert.equal(replies[0].result.structuredContent.text, 'Log for slow-key');
+	assert.equal(replies[1].result.structuredContent.text, 'Log for fast-key');
+	assert.equal(replies[2].result.isError, true);
+	assert.doesNotMatch(JSON.stringify(replies[2]), /denied-key|server-key/);
+	const workflow = await httpRPC(url, 'tools/call', { name: 'get_workflow_job_outputs', arguments: { id: 'parent' } }, {
+		headers: { Authorization: 'Bearer reader-key' }
+	});
+	assert.equal(workflow.result.structuredContent.rows[0].output, 'reader-key');
+	assert.doesNotMatch(JSON.stringify(workflow), /private-token|server-key/);
+	assert.deepEqual(calls.slice(-2), [
+		{ method: 'job', id: 'parent', key: 'reader-key' }, { method: 'job', id: 'child', key: 'reader-key' }
+	]);
 });
