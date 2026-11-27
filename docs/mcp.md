@@ -165,6 +165,7 @@ This opens only the HTTPS listener. Restart after replacing certificate files. U
 | `update_event` | Apply changes using an exact ID and the revision returned by `get_event`. |
 | `delete_event` | Delete an event while retaining historical jobs. Active jobs prevent deletion. |
 | `run_event` | Launch an enabled event with a manual trigger, optionally supplying parameters and input data. |
+| `list_active_jobs` | Find running, queued, and other in-progress jobs by state, event, category or server. Returns job IDs and status summaries. |
 | `get_job` | Inspect job state, completion and output. Optional `fields` selects other job properties. |
 | `get_job_log` | Read a completed job's console log, including archived logs, in bounded byte ranges. |
 | `tail_job_log` | Read recent console output from a running job, along with its current state. |
@@ -174,18 +175,39 @@ This opens only the HTTPS listener. Restart after replacing certificate files. U
 | `update_ticket` | Apply only supplied fields to a ticket by exact ID. |
 | `delete_ticket` | Permanently delete a ticket by exact ID. |
 | `comment_ticket` | Append a Markdown comment with the authenticated key as its author. |
-| `list_plugins`, `get_plugin`, `create_plugin`, `update_plugin`, `delete_plugin` | Manage plugin definitions, including Monitor Plugins. |
-| `list_monitors`, `get_monitor`, `create_monitor`, `update_monitor`, `delete_monitor` | Manage server monitor definitions. |
-| `list_alerts`, `get_alert`, `create_alert`, `update_alert`, `delete_alert` | Manage alert definitions. |
-| `list_groups`, `get_group`, `create_group`, `update_group`, `delete_group` | Manage server group definitions. |
+| `list_plugins` | Find plugin definitions by title or type, including Monitor Plugins. |
+| `get_plugin` | Read a plugin definition and its revision by exact ID. |
+| `create_plugin` | Create a plugin definition, including a Monitor Plugin. |
+| `update_plugin` | Update selected plugin fields by exact ID, with an optional revision check. |
+| `delete_plugin` | Delete a plugin definition by exact ID. |
+| `list_monitors` | Find server monitor definitions by title. |
+| `get_monitor` | Read a monitor definition and its revision by exact ID. |
+| `create_monitor` | Create a server monitor with a source expression and data type. |
+| `update_monitor` | Update selected monitor fields by exact ID, with an optional revision check. |
+| `delete_monitor` | Delete a monitor definition by exact ID. |
+| `list_alerts` | Find alert definitions by title. |
+| `get_alert` | Read an alert definition and its revision by exact ID. |
+| `create_alert` | Create an alert definition with an expression, message and enabled status. |
+| `update_alert` | Update selected alert definition fields by exact ID, with an optional revision check. |
+| `delete_alert` | Delete an alert definition by exact ID. |
+| `list_groups` | Find server group definitions by title. |
+| `get_group` | Read a server group definition and its revision by exact ID. |
+| `create_group` | Create a server group with optional hostname matching. |
+| `update_group` | Update selected server group fields by exact ID, with an optional revision check. |
+| `delete_group` | Delete a server group definition by exact ID. |
 | `set_server_groups` | Replace the manual group memberships for one server. |
-| `test_monitor`, `test_alert` | Evaluate proposed expressions against the latest saved sample from a server. |
+| `test_monitor` | Evaluate a monitor expression against a server's latest saved sample. |
+| `test_alert` | Evaluate an alert expression and render its message using a server's latest saved sample. |
 | `search_alerts` | Search active and historical alert invocations, rather than alert definitions. |
 | `search_snapshots` | Search server/group snapshots, optionally including verbose monitoring details. |
 | `take_snapshot` | Capture the latest monitoring data for exactly one server or group. |
 | `list_servers` | List connected workers, optionally filtering by hostname, group or enabled state. |
+| `list_tags` | Find tag IDs for events, jobs and tickets. |
+| `create_tag` | Create a tag with a title and optional ID, icon and notes. |
+| `list_web_hooks` | Find existing Web Hooks by title. Returns IDs, titles and enabled status. |
+| `list_channels` | Find existing notification Channels by title. Returns IDs, titles and enabled status. |
 
-Pages default to 25 rows, capped by `max_page_size`. Events, servers and lookup collections are paginated locally after fetching the authorized collection; job, alert and snapshot searches are paginated on the server. Each lookup collection has its own total and uses the requested offset/limit.
+Pages default to 25 rows, capped by `max_page_size`. Events, servers and lookup collections are paginated locally after fetching the authorized collection. xyOps paginates active jobs and job, alert and snapshot searches on the server. Each lookup collection has its own total and uses the requested offset/limit.
 
 Updates, deletions and executions require exact IDs. Event creation requires an explicit `enabled` value. Ordinary events require category, plugin, targets and a server-selection algorithm. Workflows require a workflow object with nodes and connections. xyOps validates the full definition and permissions.
 
@@ -194,6 +216,8 @@ Event updates preserve omitted top-level fields. Supplied objects and arrays rep
 `run_event` returns immediately with a job ID. Use `get_job` until `final` is true, or search with `event:EVENT_ID` or `tags:_error`. Launches accept parameter overrides and `input.data`, but not arbitrary event overrides, test-mode bypasses or local-file uploads.
 
 ### Job output
+
+Use `list_active_jobs` to find job IDs for `get_job` or `tail_job_log`. Jobs are sorted by newest start time. Use `state` to narrow the list, for example `queued`, `active`, or `retry_delay`. The optional `event`, `category` and `server` filters take exact IDs. xyOps applies the caller's category and group restrictions before paging.
 
 `get_job` includes structured output `data` and any console `output` stored inline with the job. Use the log tools when you need live console text or a completed log that was archived separately. All three tools are available in read-only mode and use the caller's API-key permissions. Download tokens and generated download URLs are not returned.
 
@@ -216,6 +240,12 @@ Workflow `max_bytes` defaults to 8192 (8 KiB) per child's console output and per
 Only direct children are returned. A nested workflow appears as a child with `type: "workflow"`; call `get_workflow_job_outputs` with that child's ID to inspect its children. Missing, expired or inaccessible children return an `error` in their row, while the remaining page is still returned. Every child lookup independently checks the caller's permissions.
 
 All three tools accept `max_bytes` from 4 through 262144 (256 KiB). The overall `max_result_bytes` limit still applies, including JSON escaping and metadata. If a response exceeds it, reduce `max_bytes` or the workflow page `limit`.
+
+### Tags and notification destinations
+
+`list_tags`, `list_web_hooks` and `list_channels` accept a case-insensitive `title` filter and return summaries in ID order. Use the returned Web Hook and Channel IDs in event or alert actions.
+
+Use `create_tag` with `{"tag":{"title":"Needs Review"}}`. This requires `create_tags`. xyOps generates the ID when you omit it, and the result includes the ID to use on events or tickets.
 
 ### Tickets
 

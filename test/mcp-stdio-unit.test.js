@@ -37,7 +37,7 @@ test('STDIO uses the real CLI and SDK with protocol-only stdout and clean EOF', 
 	const client = stdioClient(t, { XYOPS_BASE_URL: 'http://127.0.0.1:' + backend.address().port, XYOPS_API_KEY: 'fixture-key', XYOPS_RETRIES: '4' }, ['mcp', 'stdio', '--verbose', '--debug', '--read-only']);
 	assert.deepEqual((await client.initialize()).result.capabilities.tools, { listChanged: false });
 	const listing = await client.request('tools/list');
-	assert.equal(listing.result.tools.length, 21);
+	assert.equal(listing.result.tools.length, 25);
 	assert.equal((await client.call('get_event', { id: 'fixture' })).result.structuredContent.event.revision, 2);
 	assert.equal(calls, 1);
 	const rejected = await client.call('run_event', { id: 'fixture' });
@@ -104,7 +104,7 @@ for (const { host, urlHost } of [{ host: '127.0.0.1', urlHost: '127.0.0.1' }, { 
 		const listing = await httpRPC(url, 'tools/list', {}, {
 			modern: true, headers: { Authorization: 'Bearer fixture-token' }
 		});
-		assert.equal(listing.result.tools.length, 21);
+		assert.equal(listing.result.tools.length, 25);
 		assert.equal((await fetch(url)).status, 401);
 		// Binding IPv6 must not weaken the Host allowlist.
 		const rejectedHost = await new Promise((resolve, reject) => {
@@ -172,7 +172,7 @@ test('ticket and monitoring tools use real SDK routes and validated STDIO inputs
 	const client = stdioClient(t, { XYOPS_BASE_URL: 'http://127.0.0.1:' + backend.address().port, XYOPS_API_KEY: 'fixture-key', XYOPS_MCP: '{}' });
 	await client.initialize();
 	const listing = await client.request('tools/list');
-	assert.equal(listing.result.tools.length, 43);
+	assert.equal(listing.result.tools.length, 48);
 	const invoke = async (name, args) => {
 		const reply = await client.call(name, args);
 		assert.ok(reply.result && !reply.result.isError, JSON.stringify(reply));
@@ -315,6 +315,82 @@ test('definition tools use exact IDs and the caller key through the real SDK', a
 		assert.deepEqual(requests.at(-1), { name, params: args, key: 'editor-key' });
 		await denied(name, args);
 	}
+});
+
+test('lookup tools project safe summaries, page active jobs upstream and respect tag creation privileges', async t => {
+	const requests = [];
+	const job = { id: 'j1', event: 'e1', category: 'c1', state: 'queued', position: 2 };
+	const rows = {
+		get_tags: [{ id: 'urgent', title: 'Urgent', icon: 'flag', username: 'admin' }, { id: 'normal', title: 'Normal' }],
+		get_web_hooks: [{ id: 'hook1', title: 'Alerts Hook', enabled: true, url: 'https://example.test/token', headers: [{ name: 'Authorization', value: 'private' }], body: 'private body' }],
+		get_channels: [{ id: 'channel1', title: 'Ops Alerts', enabled: false, email: ['private@example.test'], users: ['private'], web_hook: 'hook1', run_event: 'e1' }],
+		get_active_jobs: [{ ...job, params: { password: 'private' }, env: { TOKEN: 'private' }, log_file: 'internal', secrets: ['private'] }]
+	};
+	const backend = http.createServer(async (request, response) => {
+		let body = '';
+		for await (const chunk of request) body += chunk;
+		const url = new URL(request.url, 'http://fixture');
+		const path = url.pathname;
+		const name = path.split('/')[3];
+		const params = body ? JSON.parse(body) : Object.fromEntries(url.searchParams);
+		const key = request.headers['x-api-key'];
+		requests.push({ path, method: request.method, params, key });
+		let result;
+		if (name === 'create_tag' && key === 'editor-key') result = { code: 0, tag: { ...params, id: params.id || 'generated_tag', username: 'admin' } };
+		else if (name === 'create_tag') {
+			response.statusCode = 403;
+			result = { code: 'access', description: 'Permission denied' };
+		}
+		else result = { code: 0, rows: rows[name], list: { length: name === 'get_active_jobs' ? 7 : rows[name].length } };
+		response.setHeader('Content-Type', 'application/json');
+		response.end(JSON.stringify(result));
+	});
+	await new Promise(resolve => backend.listen(0, '127.0.0.1', resolve));
+	t.after(() => new Promise(resolve => { backend.close(resolve); backend.closeAllConnections(); }));
+	const env = { XYOPS_BASE_URL: 'http://127.0.0.1:' + backend.address().port, XYOPS_MCP: '{"max_page_size":2}' };
+	const client = stdioClient(t, { ...env, XYOPS_API_KEY: 'editor-key' });
+	await client.initialize();
+	const invoke = async (name, args) => {
+		const { result } = await client.call(name, args);
+		assert.ok(result && !result.isError, name);
+		assert.deepEqual(JSON.parse(result.content[0].text), result.structuredContent);
+		return result.structuredContent;
+	};
+	
+	assert.deepEqual(await invoke('list_tags', { offset: 1, limit: 1 }), {
+		rows: [{ id: 'urgent', title: 'Urgent', icon: 'flag' }], total: 2, offset: 1, limit: 1
+	});
+	assert.deepEqual((await invoke('list_web_hooks', { title: 'ALERTS' })).rows, [{ id: 'hook1', title: 'Alerts Hook', enabled: true }]);
+	assert.deepEqual((await invoke('list_channels', { title: 'OPS' })).rows, [{ id: 'channel1', title: 'Ops Alerts', enabled: false }]);
+	assert.deepEqual(await invoke('list_active_jobs', { state: 'queued', event: 'e1', category: 'c1', offset: 2, limit: 10 }), {
+		rows: [job], total: 7, offset: 2, limit: 2
+	});
+	assert.deepEqual(requests.at(-1), {
+		path: '/api/app/get_active_jobs/v1', method: 'GET', key: 'editor-key',
+		params: { state: 'queued', event: 'e1', category: 'c1', offset: '2', limit: '2' }
+	});
+	
+	const tag = { title: 'Follow up', icon: 'flag', notes: 'Check tomorrow' };
+	assert.deepEqual(await invoke('create_tag', { tag }), { tag: { id: 'generated_tag', title: tag.title, icon: tag.icon } });
+	assert.deepEqual(requests.at(-1), { path: '/api/app/create_tag/v1', method: 'POST', params: tag, key: 'editor-key' });
+	const restricted = stdioClient(t, { ...env, XYOPS_API_KEY: 'restricted-key' });
+	await restricted.initialize();
+	const denied = await restricted.call('create_tag', { tag });
+	assert.equal(denied.result.isError, true);
+	assert.match(denied.result.content[0].text, /Permission denied/);
+	assert.equal(requests.at(-1).key, 'restricted-key');
+	
+	// Lookup callers cannot request extra fields or pass arbitrary job criteria.
+	const count = requests.length;
+	for (const [name, args] of [
+		['list_web_hooks', { fields: ['headers'] }], ['list_channels', { fields: ['email'] }],
+		['list_active_jobs', { state: 'complete' }], ['list_active_jobs', { env: {} }],
+		['create_tag', { tag: { title: ' ', username: 'admin' } }]
+	]) {
+		const reply = await client.call(name, args);
+		assert.ok(reply.error || reply.result.isError, name);
+	}
+	assert.equal(requests.length, count);
 });
 
 test('job output tools use real SDK downloads, gzip, byte pages and read-only STDIO', async t => {

@@ -25,7 +25,7 @@ test('HTTP advertises a static tool catalog for modern and legacy clients', asyn
 		}, { headers });
 		for (const reply of [modern, legacy]) assert.deepEqual(reply.result.capabilities.tools, { listChanged: false });
 		const listing = await httpRPC(url, 'tools/list', {}, { headers, modern: true });
-		assert.equal(listing.result.tools.length, read_only ? 21 : tools.size);
+		assert.equal(listing.result.tools.length, read_only ? 25 : tools.size);
 	}
 });
 
@@ -141,7 +141,7 @@ test('HTTP serves both protocol generations, validates calls and rejects unautho
 	
 	for (const modern of [false, true]) {
 		const listing = await httpRPC(url, 'tools/list', {}, { headers, modern });
-		assert.equal(listing.result.tools.length, 21);
+		assert.equal(listing.result.tools.length, 25);
 		assert.ok(listing.result.tools.every(tool => tool.annotations.readOnlyHint));
 		const response = await httpRPC(url, 'tools/call', { name: 'get_event', arguments: { id: 'e1' } }, { headers, modern });
 		assert.equal(response.result.structuredContent.event.id, 'e1');
@@ -293,9 +293,10 @@ test('new HTTP mutations use each client key and read-only mode rejects every wr
 	const listing = await httpRPC(readonlyURL, 'tools/list', {}, { headers });
 	assert.deepEqual(listing.result.tools.map(tool => tool.name).sort(), [
 		'get_alert', 'get_event', 'get_event_options', 'get_group', 'get_job', 'get_job_log',
-		'get_monitor', 'get_plugin', 'get_workflow_job_outputs', 'list_alerts', 'list_events',
-		'list_groups', 'list_monitors', 'list_plugins', 'list_servers', 'search_alerts',
-		'search_jobs', 'search_snapshots', 'tail_job_log', 'test_alert', 'test_monitor'
+		'get_monitor', 'get_plugin', 'get_workflow_job_outputs', 'list_active_jobs', 'list_alerts',
+		'list_channels', 'list_events', 'list_groups', 'list_monitors', 'list_plugins', 'list_servers',
+		'list_tags', 'list_web_hooks', 'search_alerts', 'search_jobs', 'search_snapshots',
+		'tail_job_log', 'test_alert', 'test_monitor'
 	]);
 	for (const tool of tools.values()) {
 		if (tool.description.annotations.readOnlyHint) continue;
