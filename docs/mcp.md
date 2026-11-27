@@ -174,6 +174,12 @@ This opens only the HTTPS listener. Restart after replacing certificate files. U
 | `update_ticket` | Apply only supplied fields to a ticket by exact ID. |
 | `delete_ticket` | Permanently delete a ticket by exact ID. |
 | `comment_ticket` | Append a Markdown comment with the authenticated key as its author. |
+| `list_plugins`, `get_plugin`, `create_plugin`, `update_plugin`, `delete_plugin` | Manage plugin definitions, including Monitor Plugins. |
+| `list_monitors`, `get_monitor`, `create_monitor`, `update_monitor`, `delete_monitor` | Manage server monitor definitions. |
+| `list_alerts`, `get_alert`, `create_alert`, `update_alert`, `delete_alert` | Manage alert definitions. |
+| `list_groups`, `get_group`, `create_group`, `update_group`, `delete_group` | Manage server group definitions. |
+| `set_server_groups` | Replace the manual group memberships for one server. |
+| `test_monitor`, `test_alert` | Evaluate proposed expressions against the latest saved sample from a server. |
 | `search_alerts` | Search active and historical alert invocations, rather than alert definitions. |
 | `search_snapshots` | Search server/group snapshots, optionally including verbose monitoring details. |
 | `take_snapshot` | Capture the latest monitoring data for exactly one server or group. |
@@ -221,6 +227,16 @@ Use `comment_ticket` with `{"id":"TICKET_ID","body":"The backup is working again
 
 ### Monitoring
 
+Use the definition `list_*` tools to find exact IDs. They return paginated summaries and accept a case-insensitive `title` filter. `list_plugins` also accepts `type`, such as `monitor`. The corresponding `get_*` tools return the full definition by ID. Use `fields` to select properties while retaining the ID and revision.
+
+Create tools take a named object (`plugin`, `monitor`, `alert` or `group`) and return a summary with the ID and revision. Set `enabled` explicitly when creating a plugin or alert. For a Monitor Plugin, set `type` to `monitor` and supply the `command`, optional `script`, output `format` and target `groups`. The default output format is `text`. Set `groups` on the plugin, monitor and alert to scope all three to the same servers.
+
+Update tools take `id` and `changes`. Pass the `revision` from the get tool to check for an intervening edit before submitting the changes. xyOps increments these definitions' revisions when it saves them. Another edit can still land between the check and the write. Omitted fields keep their current values, and supplied arrays replace the saved arrays. Read the definition again for the new revision. Delete tools take the exact definition ID.
+
+For a group with selected servers, create it with `{"group":{"id":"mail","title":"Mail servers"}}`. The default hostname pattern matches no servers. Use `list_servers` to find each target's ID and current groups, then call `set_server_groups` for each target with its complete list of group IDs, including `mail`. This switches those servers to manual group assignment and requires `update_servers`. For servers using automatic assignment, you can instead set `hostname_match` on the group to an anchored regex matching the intended hostnames.
+
+Call `test_monitor` with `server`, `source` and `data_type` to get a `value` or `fail: true` for an unresolved result. Call `test_alert` with `server`, `expression` and `message` to get a boolean `result` and the rendered `message`. These calls evaluate against the server's latest saved data without saving definitions or firing alerts. They require `edit_monitors` and `edit_alerts` respectively. All definition and membership tools use the caller's API key and xyOps applies its normal privilege and group checks.
+
 `search_alerts` accepts queries such as `active:true`, `server:SERVER_ID` or `start:>=today`. `search_snapshots` accepts queries such as `type:group`, `groups:GROUP_ID` or `source:alert`. Both support `query`, `offset`, `limit`, `sort_by` and `sort_dir` (`1` ascending, `-1` descending), defaulting to newest IDs first. xyOps applies the API key's resource restrictions. Snapshot search omits heavy nested details unless `verbose` is `true`; use small pages with verbose results to stay within the response size limit.
 
 `list_servers` returns connected worker summaries and IDs, excluding offline servers and conductor peers. `hostname` matches a case-insensitive substring, `group` matches an exact group ID, and `enabled` filters the enabled flag.
@@ -231,7 +247,7 @@ API requests are not automatically retried. A lost connection after a mutation m
 
 ## Adding a tool
 
-Every bundled `.js` file in `lib/mcp/tools/` exports:
+Every bundled `.js` file in `lib/mcp/tools/` exports one tool or an array of related tools. Each tool provides the following functions.
 
 | Function | Contract |
 | --- | --- |

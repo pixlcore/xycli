@@ -37,7 +37,7 @@ test('STDIO uses the real CLI and SDK with protocol-only stdout and clean EOF', 
 	const client = stdioClient(t, { XYOPS_BASE_URL: 'http://127.0.0.1:' + backend.address().port, XYOPS_API_KEY: 'fixture-key', XYOPS_RETRIES: '4' }, ['mcp', 'stdio', '--verbose', '--debug', '--read-only']);
 	assert.deepEqual((await client.initialize()).result.capabilities.tools, { listChanged: false });
 	const listing = await client.request('tools/list');
-	assert.equal(listing.result.tools.length, 11);
+	assert.equal(listing.result.tools.length, 21);
 	assert.equal((await client.call('get_event', { id: 'fixture' })).result.structuredContent.event.revision, 2);
 	assert.equal(calls, 1);
 	const rejected = await client.call('run_event', { id: 'fixture' });
@@ -104,7 +104,7 @@ for (const { host, urlHost } of [{ host: '127.0.0.1', urlHost: '127.0.0.1' }, { 
 		const listing = await httpRPC(url, 'tools/list', {}, {
 			modern: true, headers: { Authorization: 'Bearer fixture-token' }
 		});
-		assert.equal(listing.result.tools.length, 11);
+		assert.equal(listing.result.tools.length, 21);
 		assert.equal((await fetch(url)).status, 401);
 		// Binding IPv6 must not weaken the Host allowlist.
 		const rejectedHost = await new Promise((resolve, reject) => {
@@ -172,7 +172,7 @@ test('ticket and monitoring tools use real SDK routes and validated STDIO inputs
 	const client = stdioClient(t, { XYOPS_BASE_URL: 'http://127.0.0.1:' + backend.address().port, XYOPS_API_KEY: 'fixture-key', XYOPS_MCP: '{}' });
 	await client.initialize();
 	const listing = await client.request('tools/list');
-	assert.equal(listing.result.tools.length, 20);
+	assert.equal(listing.result.tools.length, 43);
 	const invoke = async (name, args) => {
 		const reply = await client.call(name, args);
 		assert.ok(reply.result && !reply.result.isError, JSON.stringify(reply));
@@ -210,6 +210,111 @@ test('ticket and monitoring tools use real SDK routes and validated STDIO inputs
 	assert.equal(requests.length, count);
 	client.child.stdin.end();
 	assert.equal((await client.exit)[0], 0);
+});
+
+test('definition tools use exact IDs and the caller key through the real SDK', async t => {
+	const definitions = {
+		plugin: { title: 'Queue collector', type: 'monitor', enabled: false, command: '/bin/sh', script: 'echo 0', groups: ['mail'] },
+		monitor: { title: 'Queue length', source: 'commands.queue', data_type: 'integer', groups: ['mail'] },
+		alert: { title: 'Queue too long', expression: 'monitors.queue > 10', message: 'Queue is too long', enabled: false, groups: ['mail'] },
+		group: { title: 'Mail servers' }
+	};
+	const requests = [];
+	const backend = http.createServer(async (request, response) => {
+		let body = '';
+		for await (const chunk of request) body += chunk;
+		const url = new URL(request.url, 'http://fixture');
+		const name = url.pathname.split('/')[3];
+		const params = body ? JSON.parse(body) : Object.fromEntries(url.searchParams);
+		const key = request.headers['x-api-key'];
+		requests.push({ name, params, key });
+		const [verb, kind] = name.split('_');
+		const record = { ...definitions[kind.replace(/s$/, '')], id: params.id || 'exact_id', revision: 2, notes: 'Full definition' };
+		let result = { code: 0 };
+		if (key === 'restricted-key' && verb !== 'get') {
+			response.statusCode = 403;
+			result = { code: 'access', description: 'Permission denied' };
+		}
+		else if (name === 'test_monitor') result.value = 0;
+		else if (name === 'test_alert') Object.assign(result, { result: false, message: params.message });
+		else if (verb === 'get' && kind.endsWith('s')) result.rows = [record, { id: 'other_id', title: 'Other' }];
+		else if (verb === 'get' || verb === 'create') result[kind] = record;
+		response.setHeader('Content-Type', 'application/json');
+		response.end(JSON.stringify(result));
+	});
+	await new Promise(resolve => backend.listen(0, '127.0.0.1', resolve));
+	t.after(() => new Promise(resolve => { backend.close(resolve); backend.closeAllConnections(); }));
+	const connect = async key => {
+		const client = stdioClient(t, { XYOPS_BASE_URL: 'http://127.0.0.1:' + backend.address().port, XYOPS_API_KEY: key, XYOPS_MCP: '{}' });
+		await client.initialize();
+		return client;
+	};
+	const client = await connect('editor-key');
+	const restricted = await connect('restricted-key');
+	const invoke = async (name, args) => {
+		const reply = await client.call(name, args);
+		assert.ok(reply.result && !reply.result.isError, JSON.stringify(reply));
+		return reply.result.structuredContent;
+	};
+	const denied = async (name, args) => {
+		const { result } = await restricted.call(name, args);
+		assert.equal(result.isError, true, name);
+		assert.equal(result.content[0].text, 'Permission denied');
+		assert.equal(requests.at(-1).key, 'restricted-key');
+	};
+	
+	for (const [kind, definition] of Object.entries(definitions)) {
+		const id = 'exact_id';
+		const listing = await invoke('list_' + kind + 's', { title: definition.title.toUpperCase(), limit: 1 });
+		assert.equal(listing.total, 1);
+		assert.equal(listing.rows[0].id, id);
+		assert.ok(!('notes' in listing.rows[0]));
+		const read = await invoke('get_' + kind, { id, fields: ['notes'] });
+		assert.deepEqual(read[kind], { id, revision: 2, notes: 'Full definition' });
+		const create = { [kind]: definition };
+		assert.equal((await invoke('create_' + kind, create))[kind].id, id);
+		assert.equal(requests.at(-1).key, 'editor-key');
+		if (kind === 'plugin') assert.deepEqual(requests.at(-1).params, { format: 'text', quick: false, ...definition });
+		if (kind === 'group') assert.equal(requests.at(-1).params.hostname_match, '(?!)');
+		await denied('create_' + kind, create);
+		
+		const update = 'update_' + kind;
+		const remove = 'delete_' + kind;
+		const changes = { notes: '' };
+		const stale = await client.call(update, { id, revision: 1, changes });
+		assert.equal(stale.result.isError, true);
+		assert.match(stale.result.content[0].text, /Revision mismatch/);
+		assert.equal(requests.at(-1).name, 'get_' + kind);
+		assert.deepEqual(await invoke(update, { id, revision: 2, changes }), { id, updated: true });
+		assert.deepEqual(requests.at(-1), { name: update, params: { id, ...changes }, key: 'editor-key' });
+		await denied(update, { id, revision: 2, changes });
+		assert.deepEqual(requests.at(-1).params, { id, ...changes });
+		assert.deepEqual(await invoke(remove, { id }), { id, deleted: true });
+		assert.deepEqual(requests.at(-1), { name: remove, params: { id }, key: 'editor-key' });
+		await denied(remove, { id });
+		assert.deepEqual(requests.at(-1).params, { id });
+		
+		// Invalid selectors and attempts to replace the ID inside a patch never reach xyOps.
+		const count = requests.length;
+		for (const [name, args] of [[update, { id, changes: { id: 'other_id', ...changes } }], [remove, { id: 'Display Title' }]]) {
+			const reply = await client.call(name, args);
+			assert.ok(reply.error || reply.result.isError, name);
+		}
+		assert.equal(requests.length, count);
+	}
+	
+	const assignment = { id: 'server1', groups: ['existing', 'mail'] };
+	await invoke('set_server_groups', assignment);
+	assert.deepEqual(requests.at(-1), { name: 'update_server', params: { ...assignment, autoGroup: false }, key: 'editor-key' });
+	await denied('set_server_groups', assignment);
+	for (const [name, args, expected] of [
+		['test_monitor', { server: 'server1', source: 'commands.queue', data_type: 'integer' }, { value: 0 }],
+		['test_alert', { server: 'server1', expression: 'monitors.queue > 10', message: 'Queue is too long' }, { result: false, message: 'Queue is too long' }]
+	]) {
+		assert.deepEqual(await invoke(name, args), expected);
+		assert.deepEqual(requests.at(-1), { name, params: args, key: 'editor-key' });
+		await denied(name, args);
+	}
 });
 
 test('job output tools use real SDK downloads, gzip, byte pages and read-only STDIO', async t => {
