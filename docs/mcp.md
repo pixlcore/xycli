@@ -203,9 +203,20 @@ This opens only the HTTPS listener. Restart after replacing certificate files. U
 | `take_snapshot` | Capture the latest monitoring data for exactly one server or group. |
 | `list_servers` | List connected workers, optionally filtering by hostname, group or enabled state. |
 | `list_tags` | Find tag IDs for events, jobs and tickets. |
+| `get_tag` | Read a tag's title, icon, notes and revision by exact ID. |
 | `create_tag` | Create a tag with a title and optional ID, icon and notes. |
+| `update_tag` | Update a tag by exact ID, with an optional revision check. |
+| `delete_tag` | Delete a tag by exact ID. |
 | `list_web_hooks` | Find existing Web Hooks by title. Returns IDs, titles and enabled status. |
+| `get_web_hook` | Read a Web Hook's delivery settings and revision by exact ID. |
+| `create_web_hook` | Save a Web Hook with a URL, HTTP method and optional request template. |
+| `update_web_hook` | Update a Web Hook by exact ID, with an optional revision check. |
+| `delete_web_hook` | Delete a Web Hook by exact ID. |
 | `list_channels` | Find existing notification Channels by title. Returns IDs, titles and enabled status. |
+| `get_channel` | Read a notification Channel's configuration and revision by exact ID. |
+| `create_channel` | Create a notification Channel with optional recipients, a Web Hook or an event to run. |
+| `update_channel` | Update a notification Channel by exact ID, with an optional revision check. |
+| `delete_channel` | Delete a notification Channel by exact ID. |
 
 Pages default to 25 rows, capped by `max_page_size`. Events, servers and lookup collections are paginated locally after fetching the authorized collection. xyOps paginates active jobs and job, alert and snapshot searches on the server. Each lookup collection has its own total and uses the requested offset/limit.
 
@@ -246,6 +257,12 @@ All three tools accept `max_bytes` from 4 through 262144 (256 KiB). The overall 
 `list_tags`, `list_web_hooks` and `list_channels` accept a case-insensitive `title` filter and return summaries in ID order. Use the returned Web Hook and Channel IDs in event or alert actions.
 
 Use `create_tag` with `{"tag":{"title":"Needs Review"}}`. This requires `create_tags`. xyOps generates the ID when you omit it, and the result includes the ID to use on events or tickets.
+
+`create_web_hook` takes a `web_hook` object with `title`, `url` and an uppercase `method`. It also accepts optional `headers` as `{name, value}` objects and `body` as a template string. The URL, headers and body are write-only through MCP because they can contain credentials. `get_web_hook` returns the saved method and other delivery settings, along with the revision.
+
+`create_channel` takes a `channel` object with `title` and optional recipients or actions. Use `users` for an array of usernames, `email` for a comma-separated list of addresses, and exact resource IDs for `web_hook` and `run_event`. `get_channel` returns those saved settings and the revision. New Web Hooks and Channels default to enabled. Set `enabled` to `false` when you want to configure one before using it in an action.
+
+The update tools accept `id`, `changes` and an optional expected `revision`. The revision check runs before the write, so a concurrent edit can still land between the check and the write. Omitted fields are preserved. Supplied arrays replace the saved arrays, and an empty string clears an optional Channel link. Delete tools take the exact ID. xyOps enforces the caller's create, edit and delete privileges for each resource.
 
 ### Tickets
 

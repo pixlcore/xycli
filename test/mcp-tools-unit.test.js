@@ -10,7 +10,7 @@ const tools = require('../lib/mcp/registry.js')();
 
 test('tool schemas reject unsafe or ambiguous mutation inputs', async () => {
 	const validate = (name, args) => tools.get(name).inputSchema['~standard'].validate(args);
-	assert.equal(tools.size, 48);
+	assert.equal(tools.size, 59);
 	assert.ok((await validate('create_event', { event: { title: 'Test', category: 'general', enabled: false } })).issues);
 	assert.ok((await validate('update_event', { id: 'test', changes: { title: 'New' } })).issues);
 	assert.ok((await validate('update_event', { id: 'test', revision: 0, changes: {} })).issues);

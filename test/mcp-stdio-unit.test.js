@@ -37,7 +37,7 @@ test('STDIO uses the real CLI and SDK with protocol-only stdout and clean EOF', 
 	const client = stdioClient(t, { XYOPS_BASE_URL: 'http://127.0.0.1:' + backend.address().port, XYOPS_API_KEY: 'fixture-key', XYOPS_RETRIES: '4' }, ['mcp', 'stdio', '--verbose', '--debug', '--read-only']);
 	assert.deepEqual((await client.initialize()).result.capabilities.tools, { listChanged: false });
 	const listing = await client.request('tools/list');
-	assert.equal(listing.result.tools.length, 25);
+	assert.equal(listing.result.tools.length, 28);
 	assert.equal((await client.call('get_event', { id: 'fixture' })).result.structuredContent.event.revision, 2);
 	assert.equal(calls, 1);
 	const rejected = await client.call('run_event', { id: 'fixture' });
@@ -104,7 +104,7 @@ for (const { host, urlHost } of [{ host: '127.0.0.1', urlHost: '127.0.0.1' }, { 
 		const listing = await httpRPC(url, 'tools/list', {}, {
 			modern: true, headers: { Authorization: 'Bearer fixture-token' }
 		});
-		assert.equal(listing.result.tools.length, 25);
+		assert.equal(listing.result.tools.length, 28);
 		assert.equal((await fetch(url)).status, 401);
 		// Binding IPv6 must not weaken the Host allowlist.
 		const rejectedHost = await new Promise((resolve, reject) => {
@@ -172,7 +172,7 @@ test('ticket and monitoring tools use real SDK routes and validated STDIO inputs
 	const client = stdioClient(t, { XYOPS_BASE_URL: 'http://127.0.0.1:' + backend.address().port, XYOPS_API_KEY: 'fixture-key', XYOPS_MCP: '{}' });
 	await client.initialize();
 	const listing = await client.request('tools/list');
-	assert.equal(listing.result.tools.length, 48);
+	assert.equal(listing.result.tools.length, 59);
 	const invoke = async (name, args) => {
 		const reply = await client.call(name, args);
 		assert.ok(reply.result && !reply.result.isError, JSON.stringify(reply));
@@ -217,7 +217,13 @@ test('definition tools use exact IDs and the caller key through the real SDK', a
 		plugin: { title: 'Queue collector', type: 'monitor', enabled: false, command: '/bin/sh', script: 'echo 0', groups: ['mail'] },
 		monitor: { title: 'Queue length', source: 'commands.queue', data_type: 'integer', groups: ['mail'] },
 		alert: { title: 'Queue too long', expression: 'monitors.queue > 10', message: 'Queue is too long', enabled: false, groups: ['mail'] },
-		group: { title: 'Mail servers' }
+		group: { title: 'Mail servers' },
+		tag: { title: 'Needs Review', icon: 'flag' },
+		web_hook: {
+			title: 'Operations Web Hook', enabled: false, method: 'POST', url: 'https://example.test/private-token',
+			headers: [{ name: 'Authorization', value: 'private-header' }], body: 'private-body'
+		},
+		channel: { title: 'Operations Channel', users: ['operator'], email: 'ops@example.test', web_hook: 'ops_hook' }
 	};
 	const requests = [];
 	const backend = http.createServer(async (request, response) => {
@@ -228,7 +234,9 @@ test('definition tools use exact IDs and the caller key through the real SDK', a
 		const params = body ? JSON.parse(body) : Object.fromEntries(url.searchParams);
 		const key = request.headers['x-api-key'];
 		requests.push({ name, params, key });
-		const [verb, kind] = name.split('_');
+		const split = name.indexOf('_');
+		const verb = name.slice(0, split);
+		const kind = name.slice(split + 1);
 		const record = { ...definitions[kind.replace(/s$/, '')], id: params.id || 'exact_id', revision: 2, notes: 'Full definition' };
 		let result = { code: 0 };
 		if (key === 'restricted-key' && verb !== 'get') {
@@ -254,6 +262,7 @@ test('definition tools use exact IDs and the caller key through the real SDK', a
 	const invoke = async (name, args) => {
 		const reply = await client.call(name, args);
 		assert.ok(reply.result && !reply.result.isError, JSON.stringify(reply));
+		assert.deepEqual(JSON.parse(reply.result.content[0].text), reply.result.structuredContent);
 		return reply.result.structuredContent;
 	};
 	const denied = async (name, args) => {
@@ -272,15 +281,26 @@ test('definition tools use exact IDs and the caller key through the real SDK', a
 		const read = await invoke('get_' + kind, { id, fields: ['notes'] });
 		assert.deepEqual(read[kind], { id, revision: 2, notes: 'Full definition' });
 		const create = { [kind]: definition };
-		assert.equal((await invoke('create_' + kind, create))[kind].id, id);
+		const created = await invoke('create_' + kind, create);
+		assert.equal(created[kind].id, id);
 		assert.equal(requests.at(-1).key, 'editor-key');
 		if (kind === 'plugin') assert.deepEqual(requests.at(-1).params, { format: 'text', quick: false, ...definition });
 		if (kind === 'group') assert.equal(requests.at(-1).params.hostname_match, '(?!)');
+		if (kind === 'channel') assert.deepEqual(requests.at(-1).params, { enabled: true, ...definition });
+		if (kind === 'web_hook') {
+			assert.deepEqual(requests.at(-1).params, definition);
+			assert.deepEqual(created.web_hook, { id, revision: 2, title: definition.title, enabled: false });
+			assert.deepEqual(await invoke('get_web_hook', { id }), {
+				web_hook: { id, revision: 2, title: definition.title, enabled: false, notes: 'Full definition', method: 'POST' }
+			});
+		}
 		await denied('create_' + kind, create);
 		
 		const update = 'update_' + kind;
 		const remove = 'delete_' + kind;
-		const changes = { notes: '' };
+		let changes = { notes: '' };
+		if (kind === 'web_hook') changes = { headers: [], body: '' };
+		if (kind === 'channel') changes = { users: [], email: '', web_hook: '', run_event: '', enabled: false };
 		const stale = await client.call(update, { id, revision: 1, changes });
 		assert.equal(stale.result.isError, true);
 		assert.match(stale.result.content[0].text, /Revision mismatch/);
@@ -302,6 +322,18 @@ test('definition tools use exact IDs and the caller key through the real SDK', a
 		}
 		assert.equal(requests.length, count);
 	}
+	
+	const count = requests.length;
+	for (const [name, args] of [
+		['get_web_hook', { id: 'exact_id', fields: ['url', 'headers', 'body'] }],
+		['update_web_hook', { id: 'exact_id', changes: { headers: [{ name: 'Bad Name', value: 'test' }] } }],
+		['update_web_hook', { id: 'exact_id', changes: { url: 'file:///test' } }],
+		['update_channel', { id: 'exact_id', changes: { users: 'operator' } }]
+	]) {
+		const reply = await client.call(name, args);
+		assert.ok(reply.error || reply.result.isError, name);
+	}
+	assert.equal(requests.length, count);
 	
 	const assignment = { id: 'server1', groups: ['existing', 'mail'] };
 	await invoke('set_server_groups', assignment);
