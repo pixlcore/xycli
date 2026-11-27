@@ -1,5 +1,35 @@
 # xyCLI Changelog
 
+## Version v1.2.7
+
+> November 27, 2026
+
+- [`85b452a`](https://github.com/pixlcore/xycli/commit/85b452ac4ef150481d65e1bcdc98f21ce553febe): Version 1.2.7
+- [`92654f9`](https://github.com/pixlcore/xycli/commit/92654f9c3424afdc2a25fe48628b40809363360d): Feature: Complete MCP CRUD for tags, web hooks, and channels
+- [`6c58584`](https://github.com/pixlcore/xycli/commit/6c5858427588fa824854ee950fb04df0d2139ab1): Feature: Add tag, notification, and active job tools to MCP
+- [`b2e4d27`](https://github.com/pixlcore/xycli/commit/b2e4d272b4bd3007ba6043e969fcabee6c00ca3b): Feature: Add MCP tools for plugins, monitors, alerts, and server groups
+
+## Version v1.2.6
+
+> November 15, 2026
+
+- [`6abf9b1`](https://github.com/pixlcore/xycli/commit/6abf9b1d34394a5f953016a594bbe15ee0752414): Version 1.2.6
+- [`80f29b1`](https://github.com/pixlcore/xycli/commit/80f29b105a17454d1f57df7676386260eb2b98ef): Feature: Add MCP tools for job logs, live tails, and workflow child outputs
+
+## Version v1.2.5
+
+> November 13, 2026
+
+- [`03a284f`](https://github.com/pixlcore/xycli/commit/03a284f89e50ae2b599d12e6f55e8d03de250c5f): Version 1.2.5
+- [`f56a667`](https://github.com/pixlcore/xycli/commit/f56a6674d849889360e7d778608d7230ec762837): Dep: Bump basic-ftp override to v6.2.6 for vuln fixes.
+
+## Version v1.2.4
+
+> November 7, 2026
+
+- [`4bf1551`](https://github.com/pixlcore/xycli/commit/4bf1551a3067b98276f6d74c6d85292391be5c6d): Version 1.2.4
+- [`d18a3d2`](https://github.com/pixlcore/xycli/commit/d18a3d2c1c2b5123bcf6c75b968041af6626b82a): Fix: Fix MCP capability advertisement and transport diagnostics
+
 ## Version v1.2.3
 
 > November 5, 2026
