@@ -116,7 +116,7 @@ test('sync', async t => {
 				id: deleteCategoryID,
 				title: deleteCategoryTitle,
 				enabled: false,
-				color: 'gray',
+				color: 'red',
 				icon: 'trash-can-outline',
 				notes: 'Disposable delete-mode fixture',
 				actions: [],

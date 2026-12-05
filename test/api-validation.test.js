@@ -115,9 +115,11 @@ test('event CLI rejects phantom top-level properties before persistence', async 
 		const group = multiple.groups[0];
 		assert.ok(category && plugin && group, 'Category, Event Plugin and server group required');
 		
+		// Declare seed so xyOps retains it in the saved Event params.
 		const baseArgs = [
 			'--title', title, '--enabled', 'false', '--category', category.id,
 			'--plugin', plugin.id, '--targets', JSON.stringify([group.id]), '--triggers', '[]',
+			'--fields', JSON.stringify([{ id: 'seed', title: 'Seed', type: 'text', value: '' }]),
 			'--params.seed', 'Original value'
 		];
 		
