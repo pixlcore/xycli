@@ -88,7 +88,8 @@ test('servers', async t => {
 		const expectations = {
 			linux: ['curl ', '/satellite/install?t=', 'sudo sh'],
 			macos: ['curl ', '/satellite/install?t=', 'os=macos', 'sudo sh'],
-			windows: ['powershell', '/satellite/install?t=', 'os=windows'],
+			// Both the older PowerShell wrapper and the direct PowerShell command use IEX.
+			windows: ['iex', '/satellite/install?t=', 'os=windows'],
 			docker: ['docker run', '/satellite/config?t=', 'ghcr.io']
 		};
 		

@@ -30,6 +30,44 @@ test('server client config cannot supply sync settings or overwrite local settin
 	}
 });
 
+test('job algorithm labels work with nested, legacy, and missing UI menus', () => {
+	const menu = 'event_target_algo_menu';
+	const legacy = { [menu]: [{ id: 'random', title: 'Random' }] };
+	const menus = { [menu]: [{ id: 'random', title: 'Aléatoire' }] };
+	
+	// The catalog label takes precedence when both menu layouts are present.
+	for (const [ui, title] of [
+		[{ menus }, 'Aléatoire'],
+		[{ ...legacy, menus }, 'Aléatoire'],
+		[legacy, 'Random'],
+		[{ menus: {} }, 'random'],
+		[undefined, 'random']
+	]) {
+		const context = { ...utils, config: { ui } };
+		assert.equal(context.getNiceAlgo('random'), title);
+		assert.equal(context.getNiceAlgo('unknown_algo'), 'unknown_algo');
+	}
+});
+
+test('ticket actions use catalog labels and fall back to IDs when menus are missing', () => {
+	const menus = {
+		action_condition_menu: [{ id: 'success', title: 'On Success' }],
+		alert_action_condition_menu: [{ id: 'alert_new', title: 'Alert Fired' }],
+		ticket_types: [{ id: 'issue', title: 'Issue' }]
+	};
+	const context = { ...utils, config: { ui: { menus } }, condition_colors: {} };
+	const action = { type: 'ticket', condition: 'alert_new', ticket_type: 'issue' };
+	
+	const display = context.getJobActionDisplayArgs(action);
+	assert.equal(display.condition.title, 'Alert Fired');
+	assert.equal(display.desc, 'Issue');
+	
+	context.config.ui = {};
+	const fallback = context.getJobActionDisplayArgs(action);
+	assert.equal(fallback.condition.title, 'alert_new');
+	assert.equal(fallback.desc, 'issue');
+});
+
 test('executable language detection accepts Unix and Windows command forms', () => {
 	// Plugin definitions are portable, so exercise both path styles regardless of
 	// the operating system running this test.

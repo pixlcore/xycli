@@ -12,7 +12,6 @@ test('tickets', async t => {
 	loadTestConfig();
 	const check = createCheck(t);
 	const stamp = Date.now();
-	const id = 'tcli_ticket_' + stamp;
 	const subject = 'CLI Ticket Test ' + stamp;
 	const tagID = 'cli_ticket_tag_' + stamp;
 	const temp = createTempDir(t, 'xycli-ticket-test-');
@@ -21,6 +20,7 @@ test('tickets', async t => {
 	const secondFile = Path.join(temp, 'second-attachment.json');
 	const traceFile = Path.join(temp, 'trace.jsonl');
 	const body = '# Test Ticket\n\n- **Bold item** with `code`\n';
+	let id;
 	let ticketCreated = false;
 	let tagCreated = false;
 	let commentAuthor = '';
@@ -37,7 +37,7 @@ test('tickets', async t => {
 		tagCreated = true;
 
 		await check('dry creation fills web editor defaults', () => {
-			const req = json(['ticket', 'create', '--id', id, '--subject', subject, '--dry']);
+			const req = json(['ticket', 'create', '--subject', subject, '--dry']);
 			assert.equal(req.status, 'open');
 			assert.equal(req.type, 'change');
 			assert.equal(req.body, '');
@@ -52,13 +52,14 @@ test('tickets', async t => {
 		// upload fails after creation, the finally block still removes the Ticket.
 		ticketCreated = true;
 		const created = json([
-			'ticket', 'create', '--id', id, '--subject', subject,
+			'ticket', 'create', '--subject', subject,
 			'--status', 'draft', '--type', 'issue', '--body', '@' + bodyFile,
 			'--file', firstFile
 		]);
+		id = created.id;
 
 		await check('create keeps Ticket draft and uploads a saved attachment', () => {
-			assert.equal(created.id, id);
+			assert.match(id, /^t[a-z0-9_]+$/);
 			assert.equal(created.subject, subject);
 			assert.equal(created.status, 'draft');
 			assert.equal(created.type, 'issue');
@@ -243,9 +244,16 @@ test('tickets', async t => {
 		const cleanupErrors = [];
 		if (ticketCreated) {
 			try {
-				await sdk.api.deleteTicket({ id: id });
-				const result = await sdk.api.getTicket({ id: id });
-				if (!result.err) cleanupErrors.push(new Error('Disposable Ticket remains: ' + id));
+				// If the upload fails, the combined command may exit before printing the server-assigned ID.
+				if (!id) {
+					const { rows } = await apiCall('searchTickets', { query: '"' + subject + '"', limit: 10 });
+					id = rows.find(row => row.subject === subject && row.status === 'draft')?.id;
+				}
+				if (id) {
+					await apiCall('deleteTicket', { id });
+					const result = await sdk.api.getTicket({ id });
+					if (!result.err) cleanupErrors.push(new Error('Disposable Ticket remains: ' + id));
+				}
 			}
 			catch (error) { cleanupErrors.push(error); }
 		}
