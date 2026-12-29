@@ -1,5 +1,20 @@
 # xyCLI Changelog
 
+## Version v1.2.9
+
+> December 29, 2026
+
+- [`3e113b0`](https://github.com/pixlcore/xycli/commit/3e113b07c39fb37ab2baaf84636e920a7ff11d04): Version 1.2.9
+- [`5898588`](https://github.com/pixlcore/xycli/commit/5898588a0efe7eda59f311e7af37f3905cac2262): Fix xyCLI menu lookups for xyOps localization catalogs
+
+## Version v1.2.8
+
+> December 5, 2026
+
+- [`b81848f`](https://github.com/pixlcore/xycli/commit/b81848f053b2686f900951d4b002a13dc887c850): Version 1.2.8
+	- Bump xyops-sdk to v1.0.10 for latest pixl-request (upload retry fix)
+- [`7f1f901`](https://github.com/pixlcore/xycli/commit/7f1f901921b0052143999f1b2a03f9879e650028): Fix event validation and sync test fixtures
+
 ## Version v1.2.7
 
 > November 27, 2026
